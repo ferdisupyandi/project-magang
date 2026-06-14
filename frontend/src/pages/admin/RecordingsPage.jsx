@@ -154,8 +154,10 @@ class ModalErrorBoundary extends Component {
 
 /* ── Video Modal ── */
 function VideoModal({ rec, onClose }) {
-  const videoRef = useRef(null);
-  const pollRef  = useRef(null);
+  const videoRef  = useRef(null);
+  const canvasRef = useRef(null);
+  const animRef   = useRef(null);
+  const pollRef   = useRef(null);
   const [aiPanel,   setAiPanel]   = useState(false);
   const [jobStatus, setJobStatus] = useState(null);
   const [jobError,  setJobError]  = useState("");
@@ -163,6 +165,7 @@ function VideoModal({ rec, onClose }) {
   const [results,   setResults]   = useState(null);
   const [starting,  setStarting]  = useState(false);
   const [videoDur,  setVideoDur]  = useState(rec.duration || 0);
+  const [showBbox,  setShowBbox]  = useState(true);
 
   const getToken = () => useAuthStore.getState().token || "";
   const getBase  = () => API_BASE_URL || "";
@@ -172,10 +175,108 @@ function VideoModal({ rec, onClose }) {
   useEffect(() => {
     const fn = (e) => { if (e.key === "Escape") onClose(); };
     window.addEventListener("keydown", fn);
-    return () => { window.removeEventListener("keydown", fn); clearInterval(pollRef.current); };
+    return () => {
+      window.removeEventListener("keydown", fn);
+      clearInterval(pollRef.current);
+      cancelAnimationFrame(animRef.current);
+    };
   }, [onClose]);
 
-  // ── Group deteksi menjadi "scene" (penampakan) berdasarkan jarak waktu ──
+  /* ── Canvas Bounding Box — requestAnimationFrame loop ── */
+  useEffect(() => {
+    const video  = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas) return;
+
+    const detList = Array.isArray(results?.detections) ? results.detections : [];
+    const WINDOW  = 1.2; // tampilkan kotak ±1.2 detik dari timestamp deteksi
+
+    const draw = () => {
+      const ctx = canvas.getContext("2d");
+      const rect = video.getBoundingClientRect();
+      canvas.width  = rect.width;
+      canvas.height = rect.height;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      const hasDets = showBbox && detList.length > 0 && !video.paused;
+      if (hasDets) {
+        const ct = video.currentTime;
+        /* Kompensasi letterbox: hitung area video aktual dalam elemen */
+        const vw = video.videoWidth  || 1280;
+        const vh = video.videoHeight || 720;
+        const vidAspect = vw / vh;
+        const canAspect = canvas.width / canvas.height;
+        let dw, dh, ox, oy;
+        if (vidAspect > canAspect) {
+          dw = canvas.width; dh = canvas.width / vidAspect;
+          ox = 0;            oy = (canvas.height - dh) / 2;
+        } else {
+          dh = canvas.height; dw = canvas.height * vidAspect;
+          oy = 0;             ox = (canvas.width - dw) / 2;
+        }
+
+        detList.forEach((det) => {
+          if (Math.abs(det.timestamp_sec - ct) > WINDOW) return;
+          const bx = det.bbox?.x ?? 0, by = det.bbox?.y ?? 0;
+          const bw = det.bbox?.w ?? 0, bh = det.bbox?.h ?? 0;
+          if (!bw || !bh) return;
+
+          /* Koordinat piksel canvas */
+          const px = ox + bx * dw, py = oy + by * dh;
+          const pw = bw * dw,      ph = bh * dh;
+
+          /* Fade berdasarkan jarak waktu */
+          const dist    = Math.abs(det.timestamp_sec - ct);
+          const opacity = Math.max(0, 1 - dist / WINDOW);
+          const corner  = Math.min(pw, ph) * 0.22;
+
+          ctx.save();
+          ctx.globalAlpha = opacity;
+
+          /* Kotak utama — tipis, transparan */
+          ctx.strokeStyle = "rgba(255,255,255,0.55)";
+          ctx.lineWidth   = 1.5;
+          ctx.strokeRect(px, py, pw, ph);
+
+          /* Corner brackets gaya surveillance */
+          ctx.strokeStyle = "#FFFFFF";
+          ctx.lineWidth   = 2.5;
+          ctx.shadowColor = "rgba(255,255,255,0.5)";
+          ctx.shadowBlur  = 6;
+          // TL
+          ctx.beginPath(); ctx.moveTo(px, py + corner); ctx.lineTo(px, py); ctx.lineTo(px + corner, py); ctx.stroke();
+          // TR
+          ctx.beginPath(); ctx.moveTo(px + pw - corner, py); ctx.lineTo(px + pw, py); ctx.lineTo(px + pw, py + corner); ctx.stroke();
+          // BL
+          ctx.beginPath(); ctx.moveTo(px, py + ph - corner); ctx.lineTo(px, py + ph); ctx.lineTo(px + corner, py + ph); ctx.stroke();
+          // BR
+          ctx.beginPath(); ctx.moveTo(px + pw - corner, py + ph); ctx.lineTo(px + pw, py + ph); ctx.lineTo(px + pw - corner, py + ph); ctx.stroke();
+
+          /* Label WAJAH */
+          ctx.shadowBlur = 0;
+          const fs  = Math.max(9, Math.min(13, pw * 0.2));
+          ctx.font  = `700 ${fs}px monospace`;
+          const tw  = ctx.measureText("WAJAH").width;
+          const lh  = fs + 6;
+          const lx  = px, ly = Math.max(0, py - lh - 2);
+          ctx.fillStyle = "rgba(255,255,255,0.9)";
+          ctx.fillRect(lx, ly, tw + 10, lh);
+          ctx.fillStyle = "#0A0A0F";
+          ctx.textAlign   = "left";
+          ctx.textBaseline = "top";
+          ctx.fillText("WAJAH", lx + 5, ly + 3);
+
+          ctx.restore();
+        });
+      }
+
+      animRef.current = requestAnimationFrame(draw);
+    };
+
+    animRef.current = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(animRef.current);
+  }, [results, showBbox]);
+
   const groupIntoScenes = (detections, gapSec = 4) => {
     if (!detections || detections.length === 0) return [];
     const sorted = [...detections].sort((a, b) => a.timestamp_sec - b.timestamp_sec);
@@ -195,7 +296,6 @@ function VideoModal({ rec, onClose }) {
     return scenes;
   };
 
-  // ── Polling ──
   const startPolling = (jId) => {
     pollRef.current = setInterval(async () => {
       try {
@@ -218,7 +318,6 @@ function VideoModal({ rec, onClose }) {
     }, 2000);
   };
 
-  // ── Mulai analisis ──
   const handleStartAnalysis = async () => {
     setStarting(true);
     setResults(null);
@@ -259,7 +358,6 @@ function VideoModal({ rec, onClose }) {
   const detections = Array.isArray(results?.detections) ? results.detections : [];
   const scenes = detections.length > 0 ? groupIntoScenes(detections) : [];
   const dur = Math.max(videoDur || 0, detections.reduce((mx, d) => Math.max(mx, d.timestamp_sec || 0), 0), 1);
-  // Batasi dot timeline (maks 200) agar tidak lambat
   const timelineDots = detections.length > 200 ? detections.filter((_, i) => i % Math.ceil(detections.length / 200) === 0) : detections;
 
   return (
@@ -289,6 +387,33 @@ function VideoModal({ rec, onClose }) {
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {/* ── Toggle Bounding Box ── */}
+            {jobStatus === "done" && detections.length > 0 && (
+              <button
+                onClick={() => setShowBbox(v => !v)}
+                title={showBbox ? "Sembunyikan kotak deteksi" : "Tampilkan kotak deteksi"}
+                style={{
+                  display: "flex", alignItems: "center", gap: 6,
+                  padding: "7px 12px", borderRadius: 8,
+                  background: showBbox ? "rgba(255,255,255,0.09)" : "transparent",
+                  border: `1px solid ${showBbox ? "rgba(255,255,255,0.22)" : "#1F1F2E"}`,
+                  color: showBbox ? "#FFFFFF" : "#71717A",
+                  fontSize: 11, fontWeight: 700, cursor: "pointer", transition: "all 0.2s",
+                  letterSpacing: "0.05em",
+                }}
+                onMouseEnter={(e) => { e.currentTarget.style.color="#FFF"; e.currentTarget.style.borderColor="rgba(255,255,255,0.25)"; }}
+                onMouseLeave={(e) => { if (!showBbox) { e.currentTarget.style.color="#71717A"; e.currentTarget.style.borderColor="#1F1F2E"; } }}
+              >
+                {/* Ikon kotak (corner-bracket SVG) */}
+                <svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="currentColor" strokeWidth="1.8">
+                  <polyline points="1,4 1,1 4,1" />
+                  <polyline points="9,1 12,1 12,4" />
+                  <polyline points="12,9 12,12 9,12" />
+                  <polyline points="4,12 1,12 1,9" />
+                </svg>
+                BBOX {showBbox ? "ON" : "OFF"}
+              </button>
+            )}
             <button onClick={() => setAiPanel(v => !v)} style={{
               display: "flex", alignItems: "center", gap: 7, padding: "8px 14px", borderRadius: 8,
               background: aiPanel ? "#FFFFFF" : "transparent", border: `1px solid ${aiPanel ? "#FFFFFF" : "#1F1F2E"}`,
@@ -321,13 +446,44 @@ function VideoModal({ rec, onClose }) {
 
         {/* ── Body ── */}
         <div style={{ display: "flex" }}>
-          {/* Video */}
-          <div style={{ flex: 1, background: "#000", minWidth: 0 }}>
+          {/* Video + Canvas Overlay */}
+          <div style={{ flex: 1, background: "#000", minWidth: 0, position: "relative" }}>
             <video ref={videoRef} controls autoPlay
               style={{ width: "100%", maxHeight: "60vh", display: "block" }}
               src={videoUrl}
               onLoadedMetadata={(e) => setVideoDur(e.target.duration)}
             />
+            {/* Canvas overlay bounding box — pointer-events:none agar tidak menghalangi kontrol video */}
+            <canvas
+              ref={canvasRef}
+              style={{
+                position: "absolute", top: 0, left: 0,
+                width: "100%", height: "100%",
+                pointerEvents: "none", zIndex: 2,
+              }}
+            />
+            {/* Badge indikator BBOX aktif */}
+            {jobStatus === "done" && detections.length > 0 && showBbox && (
+              <div style={{
+                position: "absolute", top: 8, left: 8, zIndex: 3,
+                display: "flex", alignItems: "center", gap: 5,
+                background: "rgba(0,0,0,0.68)",
+                border: "1px solid rgba(255,255,255,0.12)",
+                padding: "3px 9px", borderRadius: 5,
+                backdropFilter: "blur(6px)",
+                pointerEvents: "none",
+              }}>
+                <span style={{
+                  width: 5, height: 5, borderRadius: "50%",
+                  background: "#FFFFFF",
+                  boxShadow: "0 0 6px rgba(255,255,255,0.7)",
+                  animation: "pulse 2s infinite",
+                }} />
+                <span style={{ fontSize: 9, fontWeight: 700, color: "#FFFFFF", letterSpacing: "0.09em" }}>
+                  DETEKSI AKTIF
+                </span>
+              </div>
+            )}
           </div>
 
           {/* ── Panel AI ── */}
